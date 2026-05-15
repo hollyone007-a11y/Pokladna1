@@ -1,0 +1,256 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum Role {
+  ADMIN
+  MANAGER
+  WORKER
+}
+
+enum WorkerStatus {
+  WORKING
+  DAY_OFF
+  VACATION
+  SICK_LEAVE
+}
+
+enum SiteStatus {
+  PLANNED
+  ACTIVE
+  PAUSED
+  COMPLETED
+}
+
+enum ShiftStatus {
+  OPEN
+  CLOSED
+  AUTO_CLOSED
+}
+
+enum PaymentType {
+  SALARY
+  ADVANCE
+  DEBT
+  BONUS
+}
+
+enum TaskStatus {
+  TODO
+  IN_PROGRESS
+  DONE
+  BLOCKED
+}
+
+enum PhotoKind {
+  BEFORE
+  AFTER
+  SELFIE
+  RECEIPT
+  DOCUMENT
+}
+
+// ---------------------------------------------------------------------------
+// Models
+// ---------------------------------------------------------------------------
+
+model User {
+  id               String       @id @default(cuid())
+  telegramId       String?      @unique
+  telegramUsername String?      @unique
+  fullName         String
+  phone            String?
+  photoUrl         String?
+  position         String?
+  hourlyRate       Decimal      @default(0) @db.Decimal(10, 2)
+  role             Role         @default(WORKER)
+  status           WorkerStatus @default(DAY_OFF)
+  rating           Float        @default(5)
+  qrCode           String       @unique @default(cuid())
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  shifts           Shift[]
+  managedSites     Site[]            @relation("SiteManager")
+  assignments      SiteAssignment[]
+  payments         Payment[]         @relation("PaymentSubject")
+  createdPayments  Payment[]         @relation("PaymentAuthor")
+  commentsAbout    AdminComment[]    @relation("CommentSubject")
+  commentsAuthored AdminComment[]    @relation("CommentAuthor")
+  documents        Document[]
+  tasks            Task[]
+  notifications    Notification[]
+  auditLogs        AuditLog[]
+  photoReports     PhotoReport[]
+}
+
+model Site {
+  id          String           @id @default(cuid())
+  name        String
+  address     String
+  lat         Float
+  lng         Float
+  radiusM     Int              @default(150)
+  photoUrl    String?
+  status      SiteStatus       @default(ACTIVE)
+  deadline    DateTime?
+  managerId   String?
+  manager     User?            @relation("SiteManager", fields: [managerId], references: [id])
+  createdAt   DateTime         @default(now())
+
+  shifts      Shift[]
+  assignments SiteAssignment[]
+  tasks       Task[]
+}
+
+model SiteAssignment {
+  id     String @id @default(cuid())
+  userId String
+  siteId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  site   Site   @relation(fields: [siteId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, siteId])
+}
+
+model Shift {
+  id              String        @id @default(cuid())
+  userId          String
+  siteId          String?
+  user            User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  site            Site?         @relation(fields: [siteId], references: [id])
+  status          ShiftStatus   @default(OPEN)
+
+  startAt         DateTime      @default(now())
+  endAt           DateTime?
+  breakMinutes    Int           @default(0)
+  totalMinutes    Int           @default(0)
+  overtimeMinutes Int           @default(0)
+  earnings        Decimal       @default(0) @db.Decimal(10, 2)
+
+  startLat        Float?
+  startLng        Float?
+  startAccuracy   Float?
+  startAddress    String?
+  endLat          Float?
+  endLng          Float?
+
+  device          String?
+  ip              String?
+  selfieUrl       String?
+  suspicious      Boolean       @default(false)
+  suspicionReason String?
+  lateMinutes     Int           @default(0)
+
+  createdAt       DateTime      @default(now())
+
+  pings           LocationPing[]
+  photoReports    PhotoReport[]
+}
+
+model LocationPing {
+  id        String   @id @default(cuid())
+  shiftId   String
+  shift     Shift    @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  lat       Float
+  lng       Float
+  accuracy  Float?
+  createdAt DateTime @default(now())
+}
+
+model Payment {
+  id          String      @id @default(cuid())
+  userId      String
+  user        User        @relation("PaymentSubject", fields: [userId], references: [id], onDelete: Cascade)
+  createdById String?
+  createdBy   User?       @relation("PaymentAuthor", fields: [createdById], references: [id])
+  type        PaymentType
+  amount      Decimal     @db.Decimal(10, 2)
+  note        String?
+  createdAt   DateTime    @default(now())
+}
+
+model AdminComment {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation("CommentSubject", fields: [userId], references: [id], onDelete: Cascade)
+  authorId  String?
+  author    User?    @relation("CommentAuthor", fields: [authorId], references: [id])
+  text      String
+  createdAt DateTime @default(now())
+}
+
+model Document {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name      String
+  url       String
+  createdAt DateTime @default(now())
+}
+
+model Task {
+  id          String              @id @default(cuid())
+  siteId      String?
+  site        Site?               @relation(fields: [siteId], references: [id])
+  assigneeId  String?
+  assignee    User?               @relation(fields: [assigneeId], references: [id])
+  title       String
+  description String?
+  status      TaskStatus          @default(TODO)
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+  checklist   TaskChecklistItem[]
+}
+
+model TaskChecklistItem {
+  id     String  @id @default(cuid())
+  taskId String
+  task   Task    @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  text   String
+  done   Boolean @default(false)
+}
+
+model PhotoReport {
+  id        String    @id @default(cuid())
+  shiftId   String?
+  shift     Shift?    @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  kind      PhotoKind
+  url       String
+  lat       Float?
+  lng       Float?
+  createdAt DateTime  @default(now())
+}
+
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  text      String
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id])
+  action    String
+  meta      Json?
+  ip        String?
+  createdAt DateTime @default(now())
+
+  @@index([action])
+  @@index([createdAt])
+}

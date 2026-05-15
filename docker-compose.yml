@@ -1,0 +1,51 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: workforce
+      POSTGRES_PASSWORD: workforce
+      POSTGRES_DB: workforce
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U workforce"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  web:
+    build:
+      context: .
+      target: runner
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://workforce:workforce@db:5432/workforce?schema=public
+      AUTH_SECRET: ${AUTH_SECRET:-dev-secret-change-me-please-32chars-min}
+      ALLOW_DEV_LOGIN: ${ALLOW_DEV_LOGIN:-true}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
+      TELEGRAM_ADMIN_CHAT_ID: ${TELEGRAM_ADMIN_CHAT_ID:-}
+      APP_URL: ${APP_URL:-http://localhost:3000}
+      GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:-}
+    ports:
+      - "3000:3000"
+
+  bot:
+    build:
+      context: .
+      target: builder
+    restart: unless-stopped
+    depends_on:
+      - web
+    command: ["npm", "run", "bot"]
+    environment:
+      DATABASE_URL: postgresql://workforce:workforce@db:5432/workforce?schema=public
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      APP_URL: ${APP_URL:-http://localhost:3000}
+
+volumes:
+  db_data:
