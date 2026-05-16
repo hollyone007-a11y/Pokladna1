@@ -21,6 +21,9 @@ export interface SessionData extends Scenes.WizardSessionData {
     reason?: string
   }
 
+  // Admin: pending message target (set by messageWorker)
+  pendingMsgUserId?: string
+
   // Pagination state
   pagination?: {
     offset: number

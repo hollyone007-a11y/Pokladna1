@@ -18,12 +18,8 @@ import { projectsCommand, projectDetailCallback }          from './commands/proj
 import { locationCommand, handleLocationMessage }          from './commands/location.command'
 import { advanceCommand }                                  from './commands/advance.command'
 import { statsCommand }                                    from './commands/stats.command'
-import {
-  adminCommand,
-  adminOnlineCallback,
-  adminAdvancesCallback,
-  advanceApproveCallback,
-} from './commands/admin.command'
+import { adminCommand } from './commands/admin.command'
+import { adminMenu, routeAdminCallback } from './admin/index'
 
 // ─── Bot instance ─────────────────────────────────────────────────────────────
 
@@ -83,9 +79,27 @@ bot.on('text', async ctx => {
   const text = ctx.message.text.trim()
 
   if (text === '❌ Отмена') {
-    ctx.session.shiftData   = undefined
-    ctx.session.advanceData = undefined
+    ctx.session.shiftData        = undefined
+    ctx.session.advanceData      = undefined
+    ctx.session.pendingMsgUserId = undefined
     await ctx.reply('Действие отменено.')
+    return
+  }
+
+  // Admin: forward message to worker
+  if (ctx.session.pendingMsgUserId) {
+    const targetId = ctx.session.pendingMsgUserId
+    ctx.session.pendingMsgUserId = undefined
+    const target = await (await import('@/lib/prisma')).prisma.user.findUnique({ where: { id: targetId } })
+    if (target?.telegramId) {
+      await ctx.telegram.sendMessage(
+        target.telegramId.toString(),
+        `📨 Сообщение от менеджера:\n\n${text}`,
+      )
+      await ctx.reply('✅ Сообщение отправлено.')
+    } else {
+      await ctx.reply('❌ Не удалось отправить — пользователь не привязан к Telegram.')
+    }
     return
   }
 
@@ -122,15 +136,16 @@ bot.on('callback_query', async ctx => {
   if (!('data' in ctx.callbackQuery)) return
   const data = ctx.callbackQuery.data
 
-  if (data.startsWith('shift:start:'))           return handleShiftStart(ctx, data.slice(12))
-  if (data === 'shift:stop')                     return handleShiftStop(ctx)
-  if (data.startsWith('project:detail:'))        return projectDetailCallback(ctx, data.slice(15))
-  if (data === 'project:list')                   return projectsCommand(ctx)
-  if (data === 'advance:request')                return advanceCommand(ctx)
-  if (data === 'admin:online')                   return adminOnlineCallback(ctx)
-  if (data === 'admin:advances')                 return adminAdvancesCallback(ctx)
-  if (data === 'admin:menu')                     return adminCommand(ctx)
-  if (data.startsWith('admin:advance:approve:')) return advanceApproveCallback(ctx, data.slice(23))
+  // Admin workflow — all 'a:*' callbacks
+  if (await routeAdminCallback(ctx, data)) return
+
+  // Worker-facing callbacks
+  if (data.startsWith('shift:start:'))    return handleShiftStart(ctx, data.slice(12))
+  if (data === 'shift:stop')              return handleShiftStop(ctx)
+  if (data.startsWith('project:detail:')) return projectDetailCallback(ctx, data.slice(15))
+  if (data === 'project:list')            return projectsCommand(ctx)
+  if (data === 'advance:request')         return advanceCommand(ctx)
+  if (data === 'admin:menu')              return adminMenu(ctx)
 
   await ctx.answerCbQuery()
 })
