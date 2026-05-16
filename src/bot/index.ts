@@ -1,126 +1,164 @@
-/**
- * Telegram bot — long-polling worker.
- * Handles /start, the "Open cabinet" Mini App button and inline callbacks.
- * Notifications themselves are pushed directly from API routes.
- */
-import { env } from "../lib/env";
-import { prisma } from "../lib/prisma";
+// =============================================================================
+// Bot entry point — Telegraf + middleware + command routing
+// =============================================================================
+import 'dotenv/config'
+import { Telegraf, session, Scenes } from 'telegraf'
+import type { BotContext, SessionData } from './context/bot.context'
 
-const TOKEN = env.telegramBotToken();
-const APP_URL = env.appUrl();
-const API = `https://api.telegram.org/bot${TOKEN}`;
+import { loggingMiddleware }   from './middleware/logging.middleware'
+import { rateLimitMiddleware } from './middleware/rate-limit.middleware'
+import { authMiddleware }      from './middleware/auth.middleware'
 
-interface TgUpdate {
-  update_id: number;
-  message?: {
-    chat: { id: number };
-    from?: { id: number; username?: string; first_name?: string };
-    text?: string;
-  };
-  callback_query?: {
-    id: string;
-    data?: string;
-    from: { id: number };
-    message?: { chat: { id: number } };
-  };
+import { handleBotError } from './filters/error.filter'
+
+import { startCommand, handleContactMessage }              from './commands/start.command'
+import { shiftCommand, handleShiftStart, handleShiftStop } from './commands/shift.command'
+import { salaryCommand }                                   from './commands/salary.command'
+import { projectsCommand, projectDetailCallback }          from './commands/projects.command'
+import { locationCommand, handleLocationMessage }          from './commands/location.command'
+import { advanceCommand }                                  from './commands/advance.command'
+import { statsCommand }                                    from './commands/stats.command'
+import {
+  adminCommand,
+  adminOnlineCallback,
+  adminAdvancesCallback,
+  advanceApproveCallback,
+} from './commands/admin.command'
+
+// ─── Bot instance ─────────────────────────────────────────────────────────────
+
+const token = process.env.TELEGRAM_BOT_TOKEN
+if (!token) {
+  console.warn('[bot] TELEGRAM_BOT_TOKEN not set — bot idle.')
+  setInterval(() => {}, 1 << 30)
+  process.exit(0)
 }
 
-async function call(method: string, body: unknown): Promise<void> {
-  try {
-    await fetch(`${API}/${method}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-  } catch (e) {
-    console.error(`Telegram ${method} failed:`, e);
+const bot = new Telegraf<BotContext>(token, {
+  handlerTimeout: 30_000,
+})
+
+// ─── Session (in-memory; swap for Redis session store in production) ──────────
+bot.use(session({
+  defaultSession: (): SessionData => ({
+    cursor:  0,
+    __scenes: {},
+  }),
+}))
+
+// ─── Scene manager ────────────────────────────────────────────────────────────
+const stage = new Scenes.Stage<BotContext>([])
+bot.use(stage.middleware())
+
+// ─── Global middleware (order matters) ────────────────────────────────────────
+bot.use(loggingMiddleware)
+bot.use(rateLimitMiddleware)
+bot.use(authMiddleware)
+
+// ─── Error handler ────────────────────────────────────────────────────────────
+bot.catch(handleBotError)
+
+// ─── Commands ─────────────────────────────────────────────────────────────────
+bot.command('start',    ctx => startCommand(ctx))
+bot.command('shift',    ctx => shiftCommand(ctx))
+bot.command('salary',   ctx => salaryCommand(ctx))
+bot.command('projects', ctx => projectsCommand(ctx))
+bot.command('location', ctx => locationCommand(ctx))
+bot.command('advance',  ctx => advanceCommand(ctx))
+bot.command('stats',    ctx => statsCommand(ctx))
+bot.command('admin',    ctx => adminCommand(ctx))
+
+// ─── Keyboard button text routing ─────────────────────────────────────────────
+const TEXT_ROUTES: Record<string, (ctx: BotContext) => Promise<void>> = {
+  '🕐 Начать смену':    ctx => shiftCommand(ctx),
+  '⏹ Завершить смену': ctx => shiftCommand(ctx),
+  '💰 Моя зарплата':   ctx => salaryCommand(ctx),
+  '📍 Проекты':        ctx => projectsCommand(ctx),
+  '💳 Аванс':          ctx => advanceCommand(ctx),
+  '📊 Статистика':     ctx => statsCommand(ctx),
+  '⚙️ Администрация':  ctx => adminCommand(ctx),
+}
+
+bot.on('text', async ctx => {
+  const text = ctx.message.text.trim()
+
+  if (text === '❌ Отмена') {
+    ctx.session.shiftData   = undefined
+    ctx.session.advanceData = undefined
+    await ctx.reply('Действие отменено.')
+    return
   }
-}
 
-const mainKeyboard = {
-  inline_keyboard: [
-    [{ text: "🟢 Открыть кабинет", web_app: { url: `${APP_URL}/dashboard` } }],
-    [{ text: "📊 Моя статистика", callback_data: "stats" }],
-  ],
-};
-
-async function handleStart(chatId: number, username?: string): Promise<void> {
-  const user = username
-    ? await prisma.user.findUnique({ where: { telegramUsername: username } })
-    : null;
-
-  const greeting = user
-    ? `Здравствуйте, ${user.fullName}! Ваш аккаунт привязан.`
-    : "Добро пожаловать в Workforce! Откройте кабинет и войдите через Telegram.";
-
-  await call("sendMessage", {
-    chat_id: chatId,
-    text: `${greeting}\n\nЗдесь вы отмечаете начало и конец смены, видите часы и зарплату.`,
-    reply_markup: mainKeyboard,
-  });
-}
-
-async function handleStats(chatId: number, tgId: number): Promise<void> {
-  const user = await prisma.user.findUnique({
-    where: { telegramId: String(tgId) },
-  });
-  if (!user) {
-    await call("sendMessage", {
-      chat_id: chatId,
-      text: "Аккаунт не привязан. Войдите через кабинет.",
-    });
-    return;
+  const handler = TEXT_ROUTES[text]
+  if (handler) {
+    await handler(ctx)
+    return
   }
-  const since = new Date();
-  since.setDate(since.getDate() - 7);
-  const shifts = await prisma.shift.findMany({
-    where: { userId: user.id, startAt: { gte: since } },
-  });
-  const minutes = shifts.reduce((s, x) => s + x.totalMinutes, 0);
-  const earnings = shifts.reduce((s, x) => s + Number(x.earnings), 0);
-  await call("sendMessage", {
-    chat_id: chatId,
-    text: `📊 За 7 дней:\nСмен: ${shifts.length}\nЧасов: ${(minutes / 60).toFixed(1)}\nНачислено: ${earnings.toFixed(2)}`,
-    reply_markup: mainKeyboard,
-  });
-}
 
-async function processUpdate(u: TgUpdate): Promise<void> {
-  if (u.message?.text?.startsWith("/start")) {
-    await handleStart(u.message.chat.id, u.message.from?.username);
-  } else if (u.callback_query) {
-    const cq = u.callback_query;
-    await call("answerCallbackQuery", { callback_query_id: cq.id });
-    if (cq.data === "stats" && cq.message) {
-      await handleStats(cq.message.chat.id, cq.from.id);
+  // Advance wizard: collect amount then reason
+  if (ctx.session.advanceData !== undefined) {
+    const {
+      handleAdvanceAmountInput,
+      handleAdvanceReasonInput,
+      confirmAdvanceRequest,
+    } = await import('./commands/advance.command')
+
+    if (text === '✅ Отправить запрос') {
+      await confirmAdvanceRequest(ctx)
+    } else if (ctx.session.advanceData.amount === undefined) {
+      await handleAdvanceAmountInput(ctx, text)
+    } else if (ctx.session.advanceData.reason === undefined) {
+      await handleAdvanceReasonInput(ctx, text)
     }
   }
-}
+})
 
-async function poll(): Promise<void> {
-  let offset = 0;
-  console.log("Telegram bot started (long polling).");
-  for (;;) {
-    try {
-      const res = await fetch(
-        `${API}/getUpdates?timeout=30&offset=${offset}`,
-      );
-      const json = (await res.json()) as { ok: boolean; result?: TgUpdate[] };
-      for (const update of json.result ?? []) {
-        offset = update.update_id + 1;
-        await processUpdate(update);
-      }
-    } catch (e) {
-      console.error("Polling error, retrying in 5s:", e);
-      await new Promise((r) => setTimeout(r, 5000));
-    }
+// ─── Contact & Location ───────────────────────────────────────────────────────
+bot.on('contact',  ctx => handleContactMessage(ctx))
+bot.on('location', ctx => handleLocationMessage(ctx))
+
+// ─── Callback queries ─────────────────────────────────────────────────────────
+bot.on('callback_query', async ctx => {
+  if (!('data' in ctx.callbackQuery)) return
+  const data = ctx.callbackQuery.data
+
+  if (data.startsWith('shift:start:'))           return handleShiftStart(ctx, data.slice(12))
+  if (data === 'shift:stop')                     return handleShiftStop(ctx)
+  if (data.startsWith('project:detail:'))        return projectDetailCallback(ctx, data.slice(15))
+  if (data === 'project:list')                   return projectsCommand(ctx)
+  if (data === 'advance:request')                return advanceCommand(ctx)
+  if (data === 'admin:online')                   return adminOnlineCallback(ctx)
+  if (data === 'admin:advances')                 return adminAdvancesCallback(ctx)
+  if (data === 'admin:menu')                     return adminCommand(ctx)
+  if (data.startsWith('admin:advance:approve:')) return advanceApproveCallback(ctx, data.slice(23))
+
+  await ctx.answerCbQuery()
+})
+
+// ─── Launch ───────────────────────────────────────────────────────────────────
+async function launch(): Promise<void> {
+  const mode = process.env.TELEGRAM_MODE ?? 'polling'
+
+  if (mode === 'webhook') {
+    const url    = process.env.APP_URL!
+    const path   = process.env.TELEGRAM_WEBHOOK_PATH ?? '/api/telegram/webhook'
+    const secret = process.env.TELEGRAM_WEBHOOK_SECRET
+
+    await bot.telegram.setWebhook(`${url}${path}`, { secret_token: secret })
+    console.log(`[bot] Webhook registered: ${url}${path}`)
+    // In webhook mode the Next.js API route drives bot.handleUpdate()
+  } else {
+    await bot.launch()
+    console.log('[bot] Long-polling started')
   }
 }
 
-if (!TOKEN) {
-  console.warn("TELEGRAM_BOT_TOKEN not set — bot idle. Set it to enable.");
-  // Keep the process alive so the container does not crash-loop.
-  setInterval(() => {}, 1 << 30);
-} else {
-  void poll();
-}
+launch().catch(err => {
+  console.error('[bot] Fatal:', err)
+  process.exit(1)
+})
+
+process.once('SIGINT',  () => bot.stop('SIGINT'))
+process.once('SIGTERM', () => bot.stop('SIGTERM'))
+
+export { bot }
