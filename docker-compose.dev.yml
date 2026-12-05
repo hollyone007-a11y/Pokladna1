@@ -1,0 +1,93 @@
+# =============================================================================
+# docker-compose.dev.yml — Development overrides
+# Usage: docker compose -f docker-compose.yml -f docker-compose.dev.yml up
+# =============================================================================
+
+services:
+
+  postgres:
+    ports:
+      - "5432:5432"   # expose for local GUI clients (TablePlus, DataGrip)
+
+  redis:
+    ports:
+      - "6379:6379"   # expose for local inspection (RedisInsight)
+
+  pgbouncer:
+    ports:
+      - "5433:5432"   # expose pgbouncer on alt port for dev connection
+
+  app:
+    build:
+      target: dev
+    environment:
+      NODE_ENV: development
+      ALLOW_DEV_LOGIN: "true"
+      LOG_LEVEL: debug
+      LOG_PRETTY: "true"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-workforce}:${POSTGRES_PASSWORD:-workforce_dev_secret}@pgbouncer:5432/${POSTGRES_DB:-workforce}?schema=public
+      REDIS_URL: redis://:${REDIS_PASSWORD:-redis_dev_secret}@redis:6379/0
+      AUTH_SECRET: ${AUTH_SECRET:-dev-secret-min-32-chars-placeholder}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
+      APP_URL: ${APP_URL:-http://localhost:3000}
+    volumes:
+      - .:/app                    # hot reload — mount entire repo
+      - /app/node_modules         # but keep container node_modules
+      - /app/.next                # and keep build cache
+    ports:
+      - "3000:3000"
+    command: ["npm", "run", "dev"]
+
+  bot:
+    build:
+      target: dev
+    environment:
+      NODE_ENV: development
+      TELEGRAM_MODE: polling      # always polling in dev (no webhook needed)
+      LOG_LEVEL: debug
+      DATABASE_URL: postgresql://${POSTGRES_USER:-workforce}:${POSTGRES_PASSWORD:-workforce_dev_secret}@pgbouncer:5432/${POSTGRES_DB:-workforce}?schema=public
+      REDIS_URL: redis://:${REDIS_PASSWORD:-redis_dev_secret}@redis:6379/0
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
+    volumes:
+      - .:/app
+      - /app/node_modules
+    healthcheck:
+      disable: true               # disable in dev to avoid noise
+    command: ["npm", "run", "bot:dev"]
+
+  nginx:
+    profiles:
+      - nginx-dev                 # opt-in: docker compose --profile nginx-dev up
+
+  backup:
+    profiles:
+      - backup-dev                # opt-in: not needed during development
+
+  # ---------------------------------------------------------------------------
+  # Mailpit — local SMTP server for testing email notifications
+  # ---------------------------------------------------------------------------
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    networks:
+      - app_net
+    ports:
+      - "8025:8025"   # web UI
+      - "1025:1025"   # SMTP
+
+  # ---------------------------------------------------------------------------
+  # Redis Commander — web UI for Redis inspection
+  # ---------------------------------------------------------------------------
+  redis-commander:
+    image: rediscommander/redis-commander:latest
+    restart: unless-stopped
+    networks:
+      - db_net
+    depends_on:
+      - redis
+    environment:
+      REDIS_HOSTS: "local:redis:6379:0:${REDIS_PASSWORD:-redis_dev_secret}"
+      HTTP_USER: admin
+      HTTP_PASSWORD: admin
+    ports:
+      - "8081:8081"

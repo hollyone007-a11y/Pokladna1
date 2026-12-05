@@ -1,3 +1,8 @@
+// Legacy exports preserved for backward compat — new code uses src/lib/finance/
+export { SHIFT_MULTIPLIERS, REGULAR_DAY_HOURS } from './finance/types'
+export { computeAndSavePayroll, formatPeriod }  from './finance/payroll.service'
+export { getPayrollReport, exportPayrollToExcel } from './finance/report.service'
+
 /** Standard work day before overtime kicks in. */
 export const REGULAR_DAY_MINUTES = 8 * 60;
 export const OVERTIME_MULTIPLIER = 1.5;
